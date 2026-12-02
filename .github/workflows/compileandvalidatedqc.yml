@@ -38,6 +38,11 @@ on:
         required: true
         default: 'all'
         type: string
+      rule_version:
+        description: 'Ruleset version written to $ruleVersion in source/lib/version.xule (e.g. "31.0.1"); leave blank to keep the existing value. Ignored when skipping compilation'
+        required: false
+        default: ''
+        type: string
       version_prefix:
         description: 'Optional zip filename prefix (e.g. "test" for test-dqc-us-2025-v30-ruleset.zip)'
         required: false
@@ -60,6 +65,10 @@ on:
 
 env:
   XULE_REPO: xbrlus
+  # Ruleset version override applied to version.xule after each checkout that
+  # reads or compiles it. Blank (keep existing value) when skipping compilation,
+  # since no rulesets are rebuilt and nothing is committed in that case.
+  RULE_VERSION_OVERRIDE: ${{ !inputs.skip_compilation && inputs.rule_version || '' }}
   VENV_PATH: ${{ github.workspace }}/../dqc-venv
 
 jobs:
@@ -77,11 +86,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Extract ruleset version
+      - name: Apply ruleset version
         id: version
-        run: |
-          RULE_VERSION=$(grep -oP "(?<=\\\$ruleVersion = ')[^']+" dqc_us_rules/source/lib/version.xule || true)
-          echo "rule_version=${RULE_VERSION:-unknown}" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/set-rule-version
+        with:
+          version: ${{ env.RULE_VERSION_OVERRIDE }}
 
       # Computed here (rather than in the commit job) because everything it depends
       # on — inputs plus detect-changes/build-test-matrix outputs — is already known
@@ -90,7 +99,7 @@ jobs:
       - name: Compute title
         id: title
         env:
-          RULE_VERSION: ${{ steps.version.outputs.rule_version }}
+          RULE_VERSION: ${{ steps.version.outputs.version }}
           SKIP_COMPILATION: ${{ inputs.skip_compilation }}
           TEST_MODE: ${{ inputs.test_mode }}
           VERSION_PREFIX: ${{ inputs.version_prefix }}
@@ -155,7 +164,8 @@ jobs:
       - name: Print summary
         env:
           USE_PREBUILT: ${{ needs.resolve-env.outputs.use_prebuilt }}
-          RULE_VERSION: ${{ steps.version.outputs.rule_version }}
+          RULE_VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CHANGED: ${{ steps.version.outputs.changed }}
           TITLE: ${{ steps.title.outputs.title }}
         run: |
           if [ "${{ inputs.use_prebuilt_env }}" = "true" ] && [ "$USE_PREBUILT" = "false" ]; then
@@ -172,7 +182,11 @@ jobs:
             echo ""
             echo "| Input | Value |"
             echo "|-------|-------|"
-            echo "| **Ruleset version** | \`${RULE_VERSION}\` |"
+            if [ "$VERSION_CHANGED" = "true" ]; then
+              echo "| **Ruleset version** | \`${RULE_VERSION}\` (updated by input) |"
+            else
+              echo "| **Ruleset version** | \`${RULE_VERSION}\` |"
+            fi
             echo "| **Environment** | \`${ENV_LABEL}\` |"
             echo "| **Skip compilation** | \`${{ inputs.skip_compilation }}\` |"
             echo "| **Arelle version** | \`${{ inputs.arelle_version }}\` |"
@@ -253,10 +267,17 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Apply ruleset version
+        id: set_version
+        uses: ./.github/actions/set-rule-version
+        with:
+          version: ${{ env.RULE_VERSION_OVERRIDE }}
+
       - name: Determine base commit and analyze changes
         id: analyze
         env:
           BASE_COMMIT: ${{ inputs.base_commit }}
+          VERSION_CHANGED: ${{ steps.set_version.outputs.changed }}
         run: |
           BASE="$BASE_COMMIT"
 
@@ -293,7 +314,7 @@ jobs:
           echo "Diffing $BASE..HEAD for .xule file changes..."
           CHANGED_XULE=$(git diff --name-only "$BASE"..HEAD -- '*.xule')
 
-          if [ -z "$CHANGED_XULE" ]; then
+          if [ -z "$CHANGED_XULE" ] && [ "$VERSION_CHANGED" != "true" ]; then
             echo "No .xule files changed."
             echo "changed_dirs=" >> "$GITHUB_OUTPUT"
             echo "changed_rules=" >> "$GITHUB_OUTPUT"
@@ -313,6 +334,12 @@ jobs:
           rule_ids = set()
           changed_dirs = set()
           is_full_rebuild = False
+
+          # A new $ruleVersion is embedded in every ruleset, so every source
+          # directory must be recompiled (tests are still scoped to changed rules).
+          if os.environ.get('VERSION_CHANGED') == 'true':
+              print('Ruleset version changed by workflow input - forcing full recompile.')
+              is_full_rebuild = True
 
           for f in files:
               basename = f.rsplit('/', 1)[-1]
@@ -512,6 +539,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Apply ruleset version
+        id: set_version
+        uses: ./.github/actions/set-rule-version
+        with:
+          version: ${{ env.RULE_VERSION_OVERRIDE }}
 
       - name: Discover compilable sources
         id: discover
@@ -732,6 +765,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Apply ruleset version
+        id: set_version
+        uses: ./.github/actions/set-rule-version
+        with:
+          version: ${{ env.RULE_VERSION_OVERRIDE }}
+
       - name: Compile ruleset
         uses: ./.github/actions/compile-ruleset
         with:
@@ -758,6 +797,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Apply ruleset version
+        id: set_version
+        uses: ./.github/actions/set-rule-version
+        with:
+          version: ${{ env.RULE_VERSION_OVERRIDE }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -1444,6 +1489,13 @@ jobs:
         if: steps.gate.outputs.should_commit == 'true'
         uses: actions/checkout@v6
 
+      - name: Apply ruleset version
+        id: set_version
+        if: steps.gate.outputs.should_commit == 'true'
+        uses: ./.github/actions/set-rule-version
+        with:
+          version: ${{ env.RULE_VERSION_OVERRIDE }}
+
       - name: Download all compiled rulesets
         if: steps.gate.outputs.should_commit == 'true'
         uses: actions/download-artifact@v7
@@ -1511,6 +1563,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add ./dqc_us_rules/*.zip rulesetMap.json
+          # Include version.xule only when the rule_version input changed it.
+          if [ "${{ steps.set_version.outputs.changed }}" = "true" ]; then
+            git add ./dqc_us_rules/source/lib/version.xule
+          fi
           git diff --cached --quiet && echo "No changes to commit" && exit 0
           COMMIT_MSG="${TITLE}"
           COMMIT_MSG="${COMMIT_MSG}"$'\n\n'"Python ${PY_VERSION} || Arelle ${ARELLE_VERSION} || XULE ${XULE_VERSION} || EDGAR ${EDGAR_VERSION}"
