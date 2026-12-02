@@ -39,7 +39,7 @@ on:
         default: 'all'
         type: string
       rule_version:
-        description: 'Ruleset version written to $ruleVersion in source/lib/version.xule (e.g. "31.0.1"); leave blank to keep the existing value. Ignored when skipping compilation'
+        description: 'Ruleset version written as-is to $ruleVersion in source/lib/version.xule (e.g. "31.0.1" or "v31.0.1"); leave blank to keep the existing value. Ignored when skipping compilation'
         required: false
         default: ''
         type: string
@@ -107,7 +107,8 @@ jobs:
           HAS_TESTS: ${{ needs.build-test-matrix.outputs.has_tests }}
           CHANGED_RULES_JSON: ${{ needs.build-test-matrix.outputs.changed_rules }}
         run: |
-          COMMIT_VERSION="v${RULE_VERSION}"
+          # A leading v/V in the version is allowed; don't double it up.
+          COMMIT_VERSION="v${RULE_VERSION#[vV]}"
 
           if [ "$SKIP_COMPILATION" = "true" ]; then
             # No compilation happened at all — existing .zip files were only tested.
@@ -267,17 +268,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Apply ruleset version
-        id: set_version
-        uses: ./.github/actions/set-rule-version
-        with:
-          version: ${{ env.RULE_VERSION_OVERRIDE }}
-
       - name: Determine base commit and analyze changes
         id: analyze
         env:
           BASE_COMMIT: ${{ inputs.base_commit }}
-          VERSION_CHANGED: ${{ steps.set_version.outputs.changed }}
         run: |
           BASE="$BASE_COMMIT"
 
@@ -314,7 +308,7 @@ jobs:
           echo "Diffing $BASE..HEAD for .xule file changes..."
           CHANGED_XULE=$(git diff --name-only "$BASE"..HEAD -- '*.xule')
 
-          if [ -z "$CHANGED_XULE" ] && [ "$VERSION_CHANGED" != "true" ]; then
+          if [ -z "$CHANGED_XULE" ]; then
             echo "No .xule files changed."
             echo "changed_dirs=" >> "$GITHUB_OUTPUT"
             echo "changed_rules=" >> "$GITHUB_OUTPUT"
@@ -334,12 +328,6 @@ jobs:
           rule_ids = set()
           changed_dirs = set()
           is_full_rebuild = False
-
-          # A new $ruleVersion is embedded in every ruleset, so every source
-          # directory must be recompiled (tests are still scoped to changed rules).
-          if os.environ.get('VERSION_CHANGED') == 'true':
-              print('Ruleset version changed by workflow input - forcing full recompile.')
-              is_full_rebuild = True
 
           for f in files:
               basename = f.rsplit('/', 1)[-1]
@@ -536,6 +524,7 @@ jobs:
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
       has_sources: ${{ steps.discover.outputs.has_sources }}
+      not_compiled: ${{ steps.discover.outputs.not_compiled }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -564,6 +553,7 @@ jobs:
               echo "::error::Could not extract \$ruleVersion from dqc_us_rules/source/lib/version.xule"
               exit 1
             fi
+            RULE_VERSION="${RULE_VERSION#[vV]}"
             VERSION_TAG="V${RULE_VERSION%%.*}"
           else
             VERSION_TAG="$(echo "$BRANCH_NAME" | sed 's/^v/V/')"
@@ -590,11 +580,14 @@ jobs:
           taxonomy_filters = [t.strip() for t in taxonomy_input.split(',') if t.strip()]
           year_filters = [y.strip() for y in year_input.split(',') if y.strip()]
           includes = []
+          all_dirs = []
 
           for taxonomy in sorted(os.listdir(source_root)):
               tax_path = os.path.join(source_root, taxonomy)
               if not os.path.isdir(tax_path) or taxonomy == 'lib':
                   continue
+              all_dirs += [f'{taxonomy}/{d}' for d in sorted(os.listdir(tax_path))
+                           if os.path.isdir(os.path.join(tax_path, d))]
               if 'all' not in taxonomy_filters and taxonomy not in taxonomy_filters:
                   continue
               for year_dir in sorted(os.listdir(tax_path)):
@@ -627,6 +620,12 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write(f'matrix={json.dumps(matrix)}\n')
               out.write(f'has_sources={has_sources}\n')
+              # Source directories left out of this run (by taxonomy/year filters or
+              # test_mode=changed); their existing .zip files keep whatever
+              # $ruleVersion they were last compiled with.
+              compiled = {item['label'] for item in includes}
+              not_compiled = [d for d in all_dirs if d not in compiled]
+              out.write(f'not_compiled={", ".join(not_compiled)}\n')
 
           print(f'Sources to compile ({len(includes)}):')
           for item in includes:
@@ -1460,7 +1459,7 @@ jobs:
   # ──────────────────────────────────────────────
   commit:
     name: Commit rulesets and report status
-    needs: [summary, detect-changes, build-test-matrix, compile-prebuilt, compile-fresh, validate-prebuilt, validate-fresh, combine-html-reports]
+    needs: [summary, detect-changes, build-test-matrix, build-compile-matrix, compile-prebuilt, compile-fresh, validate-prebuilt, validate-fresh, combine-html-reports]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -1536,18 +1535,28 @@ jobs:
         if: steps.gate.outputs.should_commit == 'true'
         env:
           RULE_VERSION: ${{ steps.version.outputs.rule_version }}
+          VERSION_CHANGED: ${{ steps.set_version.outputs.changed }}
           BRANCH_NAME: ${{ github.ref_name }}
         run: |
-          # Only master points the map at a release tag; every other branch
-          # points at itself so the map tracks the branch's own ruleset zips.
+          # On master the map's release ref is only rewritten when this run's
+          # rule_version input changed the version; otherwise master's release
+          # ref is left as-is (it's maintained by a separate step). Every other
+          # branch points at itself so the map tracks the branch's own ruleset zips.
+          MAP_REF=""
           if [ "$BRANCH_NAME" = "master" ]; then
-            MAP_REF="v${RULE_VERSION}"
+            if [ "$VERSION_CHANGED" = "true" ]; then
+              MAP_REF="v${RULE_VERSION#[vV]}"
+            else
+              echo "Ruleset version not changed on master — leaving rulesetMap.json release ref unchanged."
+            fi
           else
             MAP_REF="${BRANCH_NAME}"
           fi
-          sed -i -E "s|/dqc_us_rules/raw/.+/dqc_us_rules/|/dqc_us_rules/raw/${MAP_REF}/dqc_us_rules/|g" rulesetMap.json
+          if [ -n "$MAP_REF" ]; then
+            sed -i -E "s|/dqc_us_rules/raw/.+/dqc_us_rules/|/dqc_us_rules/raw/${MAP_REF}/dqc_us_rules/|g" rulesetMap.json
+            echo "Updated rulesetMap.json ref to: ${MAP_REF}"
+          fi
           sed -i -E "s/-v([0-9]+)-ruleset\.zip/-V\1-ruleset.zip/g" rulesetMap.json
-          echo "Updated rulesetMap.json ref to: ${MAP_REF}"
           cat rulesetMap.json
 
       - name: Commit and push
@@ -1559,17 +1568,28 @@ jobs:
           ARELLE_VERSION: ${{ inputs.arelle_version }}
           XULE_VERSION: ${{ inputs.xule_version }}
           EDGAR_VERSION: ${{ inputs.edgar_version }}
+          VERSION_CHANGED: ${{ steps.set_version.outputs.changed }}
+          PREVIOUS_VERSION: ${{ steps.set_version.outputs.previous }}
+          NEW_VERSION: ${{ steps.set_version.outputs.version }}
+          NOT_COMPILED: ${{ needs.build-compile-matrix.outputs.not_compiled }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add ./dqc_us_rules/*.zip rulesetMap.json
           # Include version.xule only when the rule_version input changed it.
-          if [ "${{ steps.set_version.outputs.changed }}" = "true" ]; then
+          if [ "$VERSION_CHANGED" = "true" ]; then
             git add ./dqc_us_rules/source/lib/version.xule
           fi
           git diff --cached --quiet && echo "No changes to commit" && exit 0
           COMMIT_MSG="${TITLE}"
           COMMIT_MSG="${COMMIT_MSG}"$'\n\n'"Python ${PY_VERSION} || Arelle ${ARELLE_VERSION} || XULE ${XULE_VERSION} || EDGAR ${EDGAR_VERSION}"
+          if [ "$VERSION_CHANGED" = "true" ]; then
+            COMMIT_MSG="${COMMIT_MSG}"$'\n\n'"Ruleset version changed: ${PREVIOUS_VERSION} -> ${NEW_VERSION}"
+            if [ -n "$NOT_COMPILED" ]; then
+              # Partial rebuild: only some rulesets carry the new version.
+              COMMIT_MSG="${COMMIT_MSG}"$'\n'"Mixed ruleset versions: these rulesets were not recompiled and still carry a previous version: ${NOT_COMPILED}"
+            fi
+          fi
           COMMIT_MSG="${COMMIT_MSG}"$'\n\n'"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           git commit -m "${COMMIT_MSG}"
           git push
