@@ -67,7 +67,9 @@ env:
   XULE_REPO: xbrlus
   # Ruleset version override applied to version.xule after each checkout that
   # reads or compiles it. Blank (keep existing value) when skipping compilation,
-  # since no rulesets are rebuilt and nothing is committed in that case.
+  # since no rulesets are rebuilt and nothing is committed in that case. If the
+  # version changes but no source directories need recompiling (e.g.
+  # test_mode=changed with no other .xule changes), version.xule is committed on its own.
   RULE_VERSION_OVERRIDE: ${{ !inputs.skip_compilation && inputs.rule_version || '' }}
   VENV_PATH: ${{ github.workspace }}/../dqc-venv
 
@@ -82,6 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       title: ${{ steps.title.outputs.title }}
+      version_changed: ${{ steps.version.outputs.changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -1474,15 +1477,30 @@ jobs:
           COMPILE_FRESH: ${{ needs.compile-fresh.result }}
           VALIDATE_PREBUILT: ${{ needs.validate-prebuilt.result }}
           VALIDATE_FRESH: ${{ needs.validate-fresh.result }}
+          COMPILE_MATRIX: ${{ needs.build-compile-matrix.result }}
+          HAS_SOURCES: ${{ needs.build-compile-matrix.outputs.has_sources }}
+          VERSION_CHANGED: ${{ needs.summary.outputs.version_changed }}
         run: |
           SHOULD_COMMIT=false
-          if [ "$SKIP_COMPILATION" = "false" ] \
-            && { [ "$COMPILE_PREBUILT" = "success" ] || [ "$COMPILE_FRESH" = "success" ]; } \
-            && { [ "$VALIDATE_PREBUILT" = "success" ] || [ "$VALIDATE_PREBUILT" = "skipped" ]; } \
+          VERSION_ONLY=false
+          VALIDATION_OK=false
+          if { [ "$VALIDATE_PREBUILT" = "success" ] || [ "$VALIDATE_PREBUILT" = "skipped" ]; } \
             && { [ "$VALIDATE_FRESH" = "success" ] || [ "$VALIDATE_FRESH" = "skipped" ]; }; then
-            SHOULD_COMMIT=true
+            VALIDATION_OK=true
+          fi
+          if [ "$SKIP_COMPILATION" = "false" ] && [ "$VALIDATION_OK" = "true" ]; then
+            if [ "$COMPILE_PREBUILT" = "success" ] || [ "$COMPILE_FRESH" = "success" ]; then
+              SHOULD_COMMIT=true
+            elif [ "$VERSION_CHANGED" = "true" ] && [ "$COMPILE_MATRIX" = "success" ] && [ "$HAS_SOURCES" = "false" ]; then
+              # rule_version changed but no source directories needed recompiling
+              # (e.g. test_mode=changed with no other .xule changes) — commit
+              # version.xule on its own.
+              SHOULD_COMMIT=true
+              VERSION_ONLY=true
+            fi
           fi
           echo "should_commit=$SHOULD_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "version_only=$VERSION_ONLY" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         if: steps.gate.outputs.should_commit == 'true'
@@ -1496,14 +1514,14 @@ jobs:
           version: ${{ env.RULE_VERSION_OVERRIDE }}
 
       - name: Download all compiled rulesets
-        if: steps.gate.outputs.should_commit == 'true'
+        if: steps.gate.outputs.should_commit == 'true' && steps.gate.outputs.version_only != 'true'
         uses: actions/download-artifact@v7
         with:
           path: ./artifacts
           pattern: '*-ruleset.zip'
 
       - name: Copy rulesets into repo
-        if: steps.gate.outputs.should_commit == 'true'
+        if: steps.gate.outputs.should_commit == 'true' && steps.gate.outputs.version_only != 'true'
         run: |
           echo "Downloaded artifacts:"
           find ./artifacts -name '*.zip' -type f
@@ -1532,7 +1550,7 @@ jobs:
           echo "Extracted ruleset version: $RULE_VERSION"
 
       - name: Update rulesetMap.json ref references
-        if: steps.gate.outputs.should_commit == 'true'
+        if: steps.gate.outputs.should_commit == 'true' && steps.gate.outputs.version_only != 'true'
         env:
           RULE_VERSION: ${{ steps.version.outputs.rule_version }}
           VERSION_CHANGED: ${{ steps.set_version.outputs.changed }}
@@ -1572,9 +1590,25 @@ jobs:
           PREVIOUS_VERSION: ${{ steps.set_version.outputs.previous }}
           NEW_VERSION: ${{ steps.set_version.outputs.version }}
           NOT_COMPILED: ${{ needs.build-compile-matrix.outputs.not_compiled }}
+          VERSION_ONLY: ${{ steps.gate.outputs.version_only }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "$VERSION_ONLY" = "true" ]; then
+            # Nothing was recompiled: commit only the updated version.xule. The
+            # title deliberately doesn't match the "... recompile ruleset .zip"
+            # pattern detect-changes uses to find the last compile commit.
+            git add ./dqc_us_rules/source/lib/version.xule
+            git diff --cached --quiet && echo "No changes to commit" && exit 0
+            COMMIT_MSG="Update ruleset version to v${NEW_VERSION#[vV]}"
+            COMMIT_MSG="${COMMIT_MSG}"$'\n\n'"Ruleset version changed: ${PREVIOUS_VERSION} -> ${NEW_VERSION}"
+            COMMIT_MSG="${COMMIT_MSG}"$'\n'"No rulesets were recompiled in this run; all existing ruleset .zip files still carry a previous version."
+            COMMIT_MSG="${COMMIT_MSG}"$'\n\n'"${RUN_URL}"
+            git commit -m "${COMMIT_MSG}"
+            git push
+            exit 0
+          fi
           git add ./dqc_us_rules/*.zip rulesetMap.json
           # Include version.xule only when the rule_version input changed it.
           if [ "$VERSION_CHANGED" = "true" ]; then
